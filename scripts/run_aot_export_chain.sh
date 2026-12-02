@@ -28,6 +28,11 @@ fi
 dataset_pt2="$repo_root/outputs/dataset_cfg_with_reference_100m_s$suffix.pt2"
 export CUDA_VISIBLE_DEVICES=0
 
+if ! "$python" -c 'import torch; torch.empty(1, device="cuda")'; then
+    echo "CUDA preflight failed. For driver error 803, see 'AOT export chain' in README.md." >&2
+    exit 1
+fi
+
 echo "[1/3] Export Dataset (.pt2)"
 "$python" "$repo_root/scripts/export_dataset.py" \
     --dataset realm_2_100m_w_tandem \

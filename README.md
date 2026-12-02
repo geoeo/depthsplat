@@ -98,6 +98,15 @@ with the package, not agreement with FP32. The individual Python scripts accept
 the same `--precision` option; `--fp32 on|off` still selects FP32 or TF32.
 The script works from any working directory and stops if any step fails.
 
+If CUDA initialization fails with **error 803** in the x86-64 devcontainer,
+it is probably due to host driver update. Rebuild the container, if that is not an 
+option, run this command:
+
+```bash
+LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libcuda.so.1${LD_PRELOAD:+:$LD_PRELOAD}" \
+  ./scripts/run_aot_export_chain.sh --precision fp16
+```
+
 ## Model Zoo
 
 Our pre-trained models are hosted on [Hugging Face 🤗](https://huggingface.co/haofeixu/depthsplat).
