@@ -13,11 +13,10 @@ does not depend on a previously populated dataset directory:
         --dataset realm_2_with_depth --offset 70 --indices '[0,1,2,9,10,11]' \
         --compare-eager --benchmark
 
---fp32 defaults to on, matching the default of aot_compile_depth.py. It must
-agree with how the package was built: the precision is not recorded inside the
-package, and a mismatch is silent -- the depths are simply wrong by metres. The
-build directory's build_info.json is checked at startup to catch exactly that,
-along with a torch version that no longer matches the one that compiled it.
+--precision defaults to fp32, matching aot_compile_depth.py. Select the same
+precision as the build so eager comparisons use the same arithmetic. The build
+directory's build_info.json is checked at startup for precision and torch version
+mismatches.
 
 One caveat on --compare-eager: importing depth_export_common sets
 AOTI_SAFE_INVERSE, so the eager model built here for comparison uses the same
@@ -83,8 +82,8 @@ def main() -> int:
             f"aot_compile_depth.py to get a .pt2 package."
         )
 
-    fp32 = common.apply_precision(args)
-    common.check_manifest(args.package, fp32)
+    precision = common.apply_precision(args)
+    common.check_manifest(args.package, precision)
 
     print(f"staging scenes from custom/{args.dataset} ...")
     rows = common.prepare_scenes(args)
@@ -98,7 +97,7 @@ def main() -> int:
     model = None
     if args.compare_eager:
         print("building eager model for comparison ...")
-        model = common.build_model(cfg_dict, args.device, args.num_views)
+        model = common.build_model(cfg_dict, args.device, args.num_views, precision)
 
     if args.output_dir:
         if args.output_dir.exists():
@@ -166,10 +165,9 @@ def main() -> int:
     print(f"\nran {count} scene(s) from {len(rows)} staged triplet(s)")
     if model is not None:
         print(f"worst maxabs across scenes: {worst:.3e} m")
-        if worst > 1e-2:
-            print("NOTE: a metre-scale gap usually means --fp32 disagrees with the "
-                  "build, or the package was built with --fp32 off (see "
-                  "aot_compile_depth.py)")
+        if precision == "tf32" and worst > 1e-2:
+            print("NOTE: TF32 can differ substantially between compiled and eager "
+                  "inference (see aot_compile_depth.py)")
     return 0
 
 

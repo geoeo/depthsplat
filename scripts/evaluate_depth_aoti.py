@@ -96,9 +96,9 @@ def main() -> int:
     if not args.dataset_pt2.is_file():
         raise SystemExit(f"no such dataset snapshot: {args.dataset_pt2}")
 
-    fp32 = common.apply_precision(args)
-    common.check_manifest(args.package, fp32)
-    common.check_eager_meta(args.dataset_pt2, fp32)
+    precision = common.apply_precision(args)
+    common.check_manifest(args.package, precision)
+    common.check_eager_meta(args.dataset_pt2, precision)
     print(f"loading compiled package {args.package} ...")
     runner = torch._inductor.aoti_load_package(str(args.package))
 

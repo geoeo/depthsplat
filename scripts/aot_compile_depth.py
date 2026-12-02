@@ -36,8 +36,8 @@ A package is still locked to the torch that built it, so it must be recompiled
 after a torch upgrade. build_info.json records the version and
 run_depth_aoti.py reports a mismatch at startup.
 
---fp32 is the load-bearing choice. It is baked into the generated kernels, and
-the runtime must be set to match (run_depth_aoti.py --fp32); the setting is
+--precision selects fp32 (default), tf32, or CUDA fp16 mixed precision. It is baked
+into the generated kernels. Use the same setting in run_depth_aoti.py; it is
 recorded in build_info.json so a mismatch can be caught.
 
                          package    eager   package vs eager, same precision
@@ -89,7 +89,7 @@ def main() -> int:
     common.add_precision_arg(parser)
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="build directory, created if absent (default: "
-                             "outputs/aoti/<tf32|fp32>/). Holds the .pt2 package and "
+                             "outputs/aoti/<fp32|tf32|fp16>/). Holds the .pt2 package and "
                              "its build_info.json; the package alone is enough to run "
                              "inference and can be copied anywhere.")
     parser.add_argument("--clean", action="store_true",
@@ -100,19 +100,16 @@ def main() -> int:
     args = parser.parse_args()
     common.validate_scene_selection(args)
 
-    fp32 = args.fp32 == "on"
-    variant = "fp32" if fp32 else "tf32"
-    build_dir = (args.output_dir or common.REPO_ROOT / "outputs" / "aoti" / variant).resolve()
+    precision = common.apply_precision(args)
+    build_dir = (args.output_dir or common.REPO_ROOT / "outputs" / "aoti" / precision).resolve()
     if args.clean and build_dir.exists():
         shutil.rmtree(build_dir)
         print(f"cleaned {build_dir}")
     build_dir.mkdir(parents=True, exist_ok=True)
-    output = build_dir / f"depth_predictor_{variant}.pt2"
-
-    common.apply_precision(args)
+    output = build_dir / f"depth_predictor_{precision}.pt2"
 
     print("building model ...")
-    model, inputs = common.build_model_and_inputs(args)
+    model, inputs = common.build_model_and_inputs(args, precision)
 
     with torch.no_grad():
         reference = model(*inputs).clone()
@@ -142,16 +139,16 @@ def main() -> int:
         rel = diff / reference.abs().clamp(min=1e-6)
         print(f"  package vs eager: maxabs={diff.max():.3e} m maxrel={rel.max():.3e} "
               f"mean={diff.mean():.3e} m")
-        if not fp32 and diff.max() > 1e-2:
+        if precision == "tf32" and diff.max() > 1e-2:
             print("  (expected under --fp32 off; rebuild with --fp32 on to compare "
                   "against eager at fp32 rounding)")
 
-    common.write_manifest(build_dir, fp32, output.name)
+    common.write_manifest(build_dir, precision, output.name)
     audit(package)
 
     print(f"\nbuild directory: {build_dir}")
     print(f"run it with: python scripts/run_depth_aoti.py --package {package} "
-          f"--fp32 {args.fp32}")
+          f"--precision {precision}")
     return 0
 
 

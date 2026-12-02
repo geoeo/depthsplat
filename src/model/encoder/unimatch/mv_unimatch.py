@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -419,9 +421,14 @@ class MultiViewUniMatch(nn.Module):
             # export_compat.inverse, not Tensor.inverse: aten.linalg_inv_ex
             # breaks under AOTInductor (torch 2.6 through 2.14). See
             # src/export_compat.py.
-            pose_curr = torch.matmul(
-                inverse(tgt_extrinsics), ref_extrinsics.unsqueeze(1)
-            )  # [BV, V-1, 4, 4]
+            geometry_context = (
+                torch.autocast("cuda", enabled=False)
+                if torch.is_autocast_enabled("cuda") else nullcontext()
+            )
+            with geometry_context:
+                pose_curr = torch.matmul(
+                    inverse(tgt_extrinsics), ref_extrinsics.unsqueeze(1)
+                )  # [BV, V-1, 4, 4]
 
             if scale_idx > 0:
                 # 2x upsample depth

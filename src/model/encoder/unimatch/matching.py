@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import torch
 import torch.nn.functional as F
 
@@ -45,7 +47,13 @@ def warp_with_pose_depth_candidates(
     b, d, h, w = depth.size()
     c = feature1.size(1)
 
-    with torch.no_grad():
+    # Pixel-space projections can overflow fp16, and the direct ATen sampler
+    # requires features and grid to have the same dtype.
+    use_autocast = torch.is_autocast_enabled("cuda")
+    geometry_context = torch.autocast("cuda", enabled=False) if use_autocast else nullcontext()
+    with torch.no_grad(), geometry_context:
+        if use_autocast:
+            intrinsics, pose, depth = intrinsics.float(), pose.float(), depth.float()
         # pixel coordinates
         grid = coords_grid(
             b, h, w, homogeneous=True, device=depth.device
@@ -85,6 +93,8 @@ def warp_with_pose_depth_candidates(
     # in the traced region, which torch.export() cannot handle. The branch is on a
     # Python bool and a static numel, so it resolves at trace time.
     grid = grid.view(b, d * h, w, 2)
+    if use_autocast:
+        feature1 = feature1.float()
     if grid_sample_disable_cudnn or feature1.numel() > 1000000:
         warped_feature = torch.ops.aten.grid_sampler_2d(
             feature1, grid, 0, 0, True  # bilinear, zeros padding, align_corners

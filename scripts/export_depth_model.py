@@ -62,10 +62,10 @@ def main() -> int:
                         help="skip the eager-vs-exported comparison")
     args = parser.parse_args()
 
-    common.apply_precision(args)
+    precision = common.apply_precision(args)
 
     print("building model ...")
-    model, inputs = common.build_model_and_inputs(args)
+    model, inputs = common.build_model_and_inputs(args, precision)
 
     with torch.no_grad():
         reference = model(*inputs).clone()

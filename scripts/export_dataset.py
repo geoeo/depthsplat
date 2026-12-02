@@ -45,12 +45,12 @@ def main() -> int:
 
     # Before the model is built: the eager reference is only valid at the
     # precision it was produced under, and that is what gets recorded.
-    fp32 = common.apply_precision(args)
+    precision = common.apply_precision(args)
 
     common.prepare_scenes(args)
     cfg_dict = common.build_config_for_args(args)
     saved = common.export_dataset_cfg(cfg_dict, args.output, num_views=args.num_views,
-                                      device=args.device, fp32=fp32)
+                                      device=args.device, precision=precision)
     size_mb = saved.stat().st_size / 2**20
     print(f"saved dataset cfg + raw scene tensors + eager reference to {saved} "
           f"({size_mb:.0f} MiB)")

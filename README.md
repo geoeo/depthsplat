@@ -74,21 +74,28 @@ legacy debugpy tracing, avoiding fake/meta tensor constants produced during
 
 ### AOT export chain
 
-Run the non-debug equivalents of **Export Dataset (.pt2)**,
-**AOT Compile Depth: fp32 (default)**, and **Run Depth Package: fp32 (default)**
-in sequence:
+Export the dataset, compile the AOTInductor package, and run it without a debugger:
 
 ```bash
-bash scripts/run_aot_export_chain.sh
+bash scripts/run_aot_export_chain.sh                   # FP32 (default)
+bash scripts/run_aot_export_chain.sh --precision tf32
+bash scripts/run_aot_export_chain.sh --precision fp16
 ```
 
 The [script](scripts/run_aot_export_chain.sh) uses GPU 0 and
 `/opt/conda/envs/depthsplat/bin/python`; set `PYTHON` to use another interpreter.
-It exports frames 0-2 of `realm_2_100m_w_tandem` to
+In FP32 mode it exports frames 0-2 of `realm_2_100m_w_tandem` to
 `outputs/dataset_cfg_with_reference_100m_s.pt2`, rebuilds `outputs/aoti/fp32/`
 with `--clean`, then benchmarks and compares the package against eager inference,
 saving depths and camera images under `outputs/so_depths/`.
-Existing snapshot, build, and inference outputs at those locations are replaced.
+TF32 and FP16 use their own build directories and append `_tf32` or `_fp16`
+to the snapshot and inference output names. Each run replaces only the selected
+mode's outputs.
+
+FP16 uses CUDA autocast: eligible operations run in FP16 while camera geometry
+stays FP32. The eager comparison uses the selected mode and measures agreement
+with the package, not agreement with FP32. The individual Python scripts accept
+the same `--precision` option; `--fp32 on|off` still selects FP32 or TF32.
 The script works from any working directory and stops if any step fails.
 
 ## Model Zoo

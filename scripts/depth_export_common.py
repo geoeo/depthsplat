@@ -26,6 +26,7 @@ os.environ["AOTI_SAFE_INVERSE"] = "1"
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -75,63 +76,70 @@ class DepthExport(torch.nn.Module):
         -> depth    [B, V, H, W]      metres
     """
 
-    def __init__(self, core: torch.nn.Module, attn_splits_list: list[int]):
+    def __init__(self, core: torch.nn.Module, attn_splits_list: list[int],
+                 precision: str = "fp32"):
         super().__init__()
         self.core = core
         self.attn_splits_list = attn_splits_list
+        self.use_fp16 = precision == "fp16"
 
     def forward(self, images, intrinsics, extrinsics, min_depth, max_depth):
-        out = self.core(
-            images,
-            attn_splits_list=self.attn_splits_list,
-            intrinsics=intrinsics,
-            extrinsics=extrinsics,
-            min_depth=min_depth,
-            max_depth=max_depth,
-            nn_matrix=None,
-        )
+        autocast = (torch.autocast("cuda", dtype=torch.float16, cache_enabled=False)
+                    if self.use_fp16 else nullcontext())
+        with autocast:
+            out = self.core(
+                images,
+                attn_splits_list=self.attn_splits_list,
+                intrinsics=intrinsics,
+                extrinsics=extrinsics,
+                min_depth=min_depth,
+                max_depth=max_depth,
+                nn_matrix=None,
+            )
         return out["depth_preds"][-1]
 
 
 def add_precision_arg(parser: argparse.ArgumentParser) -> None:
-    """`--fp32 on|off`, defaulting to full fp32.
-
-    fp32 is the default because it is what reproduces the Python pipeline. An fp32
-    package agrees with fp32 eager to 6.8e-03 m max (2.1e-04 m mean), and with the
-    depths src/main.py computes to 5.3e-03 m. A TF32 package disagrees with TF32
-    eager by 2.68 m max (3.2e-02 m mean), and TF32 vs fp32 within eager alone is
-    already 2.87 m max. TF32 saves roughly 23% latency and costs that agreement.
-    See scripts/aot_compile_depth.py for the full table and how it was measured.
-    """
-    parser.add_argument("--fp32", choices=["on", "off"], default="on",
-                        help="on (default): full fp32, matches the Python pipeline "
-                             "most closely. off: allow TF32, ~25%% faster but "
-                             "disagrees with Python by metres.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--precision", choices=["fp32", "tf32", "fp16"],
+                       help="fp32 (default), tf32, or CUDA fp16 mixed precision")
+    group.add_argument("--fp32", choices=["on", "off"],
+                       help="legacy alias: on selects fp32, off selects tf32")
 
 
-def apply_precision(args) -> bool:
-    """Apply --fp32 and report. Returns True when running in full fp32."""
-    fp32 = args.fp32 == "on"
-    set_tf32(not fp32)
-    print(f"precision: fp32={args.fp32} ({describe_precision()})")
-    return fp32
+def apply_precision(args: argparse.Namespace) -> str:
+    """Apply the FP32/TF32 backend settings and return the selected precision."""
+    precision = args.precision or ("tf32" if args.fp32 == "off" else "fp32")
+    if precision == "fp16" and torch.device(args.device).type != "cuda":
+        raise SystemExit("--precision fp16 requires a CUDA device")
+    set_fp32_precision(full_fp32=precision != "tf32")
+    print(f"precision: {precision} ({describe_precision()})")
+    return precision
 
 
 def manifest_path(package_path: Path) -> Path:
     return Path(package_path).parent / "build_info.json"
 
 
-def write_manifest(build_dir: Path, fp32: bool, package_name: str) -> None:
+def write_manifest(build_dir: Path, precision: str, package_name: str) -> None:
     """Record how a build was compiled, next to the .pt2 package."""
     (build_dir / "build_info.json").write_text(json.dumps({
-        "fp32": fp32,
+        "precision": precision,
         "package": package_name,
         "torch": torch.__version__,
         "created": datetime.now().isoformat(timespec="seconds"),
     }, indent=2) + "\n")
 
 
-def check_manifest(package_path: Path, fp32: bool) -> None:
+def recorded_precision(metadata: dict) -> str | None:
+    if "precision" in metadata:
+        return metadata["precision"]
+    if "fp32" in metadata:
+        return "fp32" if metadata["fp32"] else "tf32"
+    return None
+
+
+def check_manifest(package_path: Path, precision: str) -> None:
     """Warn if the runtime disagrees with how the package was built.
 
     Two mismatches are worth catching before inference rather than after:
@@ -145,17 +153,17 @@ def check_manifest(package_path: Path, fp32: bool) -> None:
     """
     path = manifest_path(package_path)
     if not path.is_file():
-        print(f"  no build_info.json beside the package; cannot verify that --fp32 "
-              f"{'on' if fp32 else 'off'} matches how it was built")
+        print(f"  no build_info.json beside the package; cannot verify that "
+              f"--precision {precision} matches how it was built")
         return
     info = json.loads(path.read_text())
-    built_fp32 = info["fp32"]
-    if built_fp32 == fp32:
-        print(f"  build_info.json: compiled with fp32={'on' if built_fp32 else 'off'} -- matches")
+    built_precision = recorded_precision(info)
+    if built_precision == precision:
+        print(f"  build_info.json: compiled with {built_precision} -- matches")
     else:
-        print(f"  *** MISMATCH: package was compiled with fp32="
-              f"{'on' if built_fp32 else 'off'} but running with fp32="
-              f"{'on' if fp32 else 'off'}. Depths will be wrong by metres. ***")
+        print(f"  *** MISMATCH: package precision is {built_precision or 'unknown'}, "
+              f"but --precision {precision} was selected. Use the build's precision "
+              f"for a valid comparison. ***")
 
     built_torch = info.get("torch")
     if built_torch and built_torch != torch.__version__:
@@ -163,21 +171,6 @@ def check_manifest(package_path: Path, fp32: bool) -> None:
               f"running torch {torch.__version__}. An AOTInductor build is not "
               f"portable across torch versions -- recompile it with "
               f"aot_compile_depth.py. ***")
-
-
-def set_tf32(enabled: bool) -> None:
-    """Delegates to src.precision, so these scripts and the pipeline cannot drift.
-
-    This model amplifies TF32 heavily: eager TF32 vs eager full-fp32 differs by
-    ~2.87 m max / 5.8e-02 m mean on a 3-view scene, and an AOTInductor package
-    compiled under TF32 disagrees with TF32 eager by ~2.68 m max / 3.2e-02 m mean
-    -- not because the graph is wrong, but because inductor selects different
-    kernels. Pinned to full fp32 the same package agrees to 6.8e-03 m, at roughly
-    30% more latency.
-
-    Whatever is chosen at compile time must also be set by the runtime.
-    """
-    set_fp32_precision(full_fp32=not enabled)
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -266,7 +259,7 @@ def build_config(data_root: Path, backbone: str | None = None,
 
 def export_dataset_cfg(cfg_dict: DictConfig | dict, output_path: str | Path,
                         num_views: int | None = None, device: str = "cuda",
-                        fp32: bool = True) -> Path:
+                        precision: str = "fp32") -> Path:
     """Serialize cfg_dict, every staged scene's raw tensors, and the eager depth
     the Python model produces for them, to a .pt2 snapshot.
 
@@ -283,16 +276,15 @@ def export_dataset_cfg(cfg_dict: DictConfig | dict, output_path: str | Path,
     reprojected between neighbouring views, against r~0.87 for the model). They
     cannot tell a sound build from a broken one, so they are no longer embedded.
 
-    The eager output depends on `fp32`: TF32 eager and full-fp32 eager differ by
-    metres on this model, so the precision is recorded alongside and checked by
-    check_eager_meta() before any comparison.
+    The eager output depends on `precision`, which is recorded alongside and
+    checked by check_eager_meta() before any comparison.
     """
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = OmegaConf.to_container(cfg_dict, resolve=True)
     scenes = []
     if num_views is not None:
-        model = build_model(cfg_dict, device, num_views)
+        model = build_model(cfg_dict, device, num_views, precision)
         for scene, batch in _iter_batches(cfg_dict, num_views):
             ctx = batch["context"]
             with torch.no_grad():
@@ -323,7 +315,7 @@ def export_dataset_cfg(cfg_dict: DictConfig | dict, output_path: str | Path,
         "cfg_dict": payload,
         "scenes": scenes,
         "eager": {
-            "fp32": fp32,
+            "precision": precision,
             "torch": str(torch.__version__),
             "num_views": num_views,
             "created": datetime.now().isoformat(timespec="seconds"),
@@ -434,7 +426,7 @@ def load_dataset_eager_meta(path: str | Path) -> dict:
     return payload.get("eager", {}) if isinstance(payload, dict) else {}
 
 
-def check_eager_meta(dataset_path: str | Path, fp32: bool) -> None:
+def check_eager_meta(dataset_path: str | Path, precision: str) -> None:
     """Warn when the snapshot's eager reference was produced at another precision.
 
     The same silent failure check_manifest() guards for the package: nothing in
@@ -447,13 +439,13 @@ def check_eager_meta(dataset_path: str | Path, fp32: bool) -> None:
         print("  snapshot carries no eager metadata; cannot verify the reference "
               "precision (it predates depth_eager -- re-export it)")
         return
-    if meta.get("fp32") == fp32:
-        print(f"  snapshot eager reference: fp32={'on' if fp32 else 'off'} -- matches")
+    reference_precision = recorded_precision(meta)
+    if reference_precision == precision:
+        print(f"  snapshot eager reference: {precision} -- matches")
     else:
-        print(f"  *** MISMATCH: snapshot's eager reference was produced with fp32="
-              f"{'on' if meta.get('fp32') else 'off'} but running with fp32="
-              f"{'on' if fp32 else 'off'}. The diff will be precision noise in "
-              f"metres, not a compile error. ***")
+        print(f"  *** MISMATCH: snapshot eager precision is "
+              f"{reference_precision or 'unknown'}, but --precision {precision} "
+              f"was selected. Differences may come from comparing precisions. ***")
     made_with = meta.get("torch")
     if made_with and made_with != torch.__version__:
         print(f"  note: eager reference came from torch {made_with}, "
@@ -478,7 +470,7 @@ def build_config_for_args(args):
     return build_config(args.data_root, backbone, checkpoint)
 
 
-def build_model(cfg_dict, device: str, num_views: int) -> DepthExport:
+def build_model(cfg_dict, device: str, num_views: int, precision: str) -> DepthExport:
     """Build the depth predictor, load pretrained weights, freeze V, wrap it."""
     cfg = load_typed_root_config(cfg_dict)
     if cfg.model.encoder.monodepth_vit_type == "vitl":
@@ -504,7 +496,7 @@ def build_model(cfg_dict, device: str, num_views: int) -> DepthExport:
     core._configured_num_views = num_views
     print(f"  num_views frozen at {num_views}")
 
-    return DepthExport(core, DEFAULT_ATTN_SPLITS).to(device).eval()
+    return DepthExport(core, DEFAULT_ATTN_SPLITS, precision).to(device).eval()
 
 
 def iter_inputs(cfg_dict, device: str, num_views: int):
@@ -561,10 +553,10 @@ def first_inputs(cfg_dict, device: str, num_views: int):
     return inputs
 
 
-def build_model_and_inputs(args):
+def build_model_and_inputs(args, precision: str):
     """Stage scenes, build the model, and return it with one example input tuple."""
     validate_scene_selection(args)
     prepare_scenes(args)
     cfg_dict = build_config_for_args(args)
-    model = build_model(cfg_dict, args.device, args.num_views)
+    model = build_model(cfg_dict, args.device, args.num_views, precision)
     return model, first_inputs(cfg_dict, args.device, args.num_views)
